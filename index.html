@@ -6,6 +6,7 @@
   <title>DIGITAL NEIGHBORHOOD — บ้านหลังเล็ก ๆ ที่มีใครสักคนรอคุณอยู่เสมอ</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.1/dist/umd/supabase.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Thai:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
@@ -684,7 +685,7 @@
               <button type="button" data-yt-preset="https://www.youtube.com/watch?v=4xDzrJKXOOY" class="rounded-lg bg-linen border border-outline/35 px-2 py-1 text-[10px] font-semibold text-outline hover:bg-parchment transition">Synthwave</button>
               <button type="button" data-yt-preset="https://www.youtube.com/watch?v=mPZkdNFkNps" class="rounded-lg bg-linen border border-outline/35 px-2 py-1 text-[10px] font-semibold text-outline hover:bg-parchment transition">เสียงฝนตก</button>
             </div>
-            <div id="ytPlayerWrap" class="rounded-2xl overflow-hidden border-2 border-outline bg-ink aspect-video flex items-center justify-center text-cream/80 text-[11px] text-center p-3"></div>
+            <div id="ytPlayerWrap" class="rounded-2xl overflow-hidden border-2 border-outline bg-ink aspect-video flex items-center justify-center text-cream/80 text-[11px] text-center"></div>
             <div class="flex items-center justify-between gap-2 text-[10px] text-muted">
               <span id="ytCurrentStatus" class="truncate">พร้อมเล่นเพลง</span>
               <div class="flex items-center gap-2 shrink-0">
@@ -2913,6 +2914,225 @@
         needsRedraw: true, time: 0, nextHouseSeq: 6
       };
 
+
+      // ==================== SUPABASE REALTIME MULTIPLAYER (PRESENCE + LIVE WALK + LIVE CHAT) ====================
+      const SUPABASE_URL = 'https://esrttmwgpfaqfyktsvoh.supabase.co';
+      const SUPABASE_KEY = 'sb_publishable_GEL5z2-4BAUMu-Oeb0n7PA_A3MuMjKQ';
+      const rtClientId = 'dn_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+      const remotePlayers = new Map();
+      let sbClient = null;
+      let rtChannel = null;
+      let rtJoined = false;
+      let lastMoveSentAt = 0;
+
+      function getLocalPresencePayload() {
+        const myAv = AVATARS.find(a => a.id === state.user.avatarId) || AVATARS[0];
+        return {
+          clientId: rtClientId,
+          username: state.currentAccount || state.user.username || 'player',
+          displayName: state.user.displayName || 'เพื่อนบ้าน',
+          avatarId: state.user.avatarId || 'cat',
+          avatarEmoji: myAv.emoji,
+          avatarBg: myAv.bg,
+          status: state.user.status || 'ออนไลน์',
+          worldId: state.currentWorldId,
+          mx: state.marketPlayer ? state.marketPlayer.tx : 0.48,
+          my: state.marketPlayer ? state.marketPlayer.ty : 0.60,
+          bx: state.beachPlayer ? state.beachPlayer.tx : 0.50,
+          by: state.beachPlayer ? state.beachPlayer.ty : 0.46,
+          gx: state.townPlayer ? state.townPlayer.tx : 14.5,
+          gy: state.townPlayer ? state.townPlayer.ty : 14.5,
+          loggedIn: Boolean(typeof isLoggedInGate !== 'undefined' && isLoggedInGate)
+        };
+      }
+
+      function rtTrackPresence() {
+        if (!rtChannel || !rtJoined) return;
+        try {
+          if (typeof isLoggedInGate !== 'undefined' && isLoggedInGate) {
+            rtChannel.track(getLocalPresencePayload());
+          } else {
+            rtChannel.untrack();
+          }
+        } catch (e) {}
+      }
+
+      function rtBroadcastMove() {
+        if (!rtChannel || !rtJoined || (typeof isLoggedInGate !== 'undefined' && !isLoggedInGate)) return;
+        const now = Date.now();
+        if (now - lastMoveSentAt < 65) return;
+        lastMoveSentAt = now;
+        try {
+          const payload = getLocalPresencePayload();
+          rtChannel.send({ type: 'broadcast', event: 'move', payload });
+          rtChannel.track(payload);
+        } catch (e) {}
+      }
+
+      function rtBroadcastChat(txt) {
+        if (!rtChannel || !rtJoined || !txt || (typeof isLoggedInGate !== 'undefined' && !isLoggedInGate)) return;
+        const p = getLocalPresencePayload();
+        try {
+          rtChannel.send({
+            type: 'broadcast',
+            event: 'chat',
+            payload: { clientId: rtClientId, displayName: p.displayName, avatarEmoji: p.avatarEmoji, worldId: p.worldId, text: txt }
+          });
+        } catch (e) {}
+      }
+
+      function rtBroadcastAdminAnnouncement(txt) {
+        if (!rtChannel || !rtJoined || !txt) return;
+        try {
+          rtChannel.send({ type: 'broadcast', event: 'admin_announce', payload: { text: txt } });
+        } catch (e) {}
+      }
+
+      function initSupabaseRealtime() {
+        if (sbClient || !window.supabase || typeof window.supabase.createClient !== 'function') return;
+        try {
+          sbClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+            realtime: { params: { eventsPerSecond: 10 } }
+          });
+          rtChannel = sbClient.channel('dn_global_world_v1', {
+            config: { presence: { key: rtClientId }, broadcast: { self: false } }
+          });
+
+          rtChannel.on('presence', { event: 'sync' }, () => {
+            const pState = rtChannel.presenceState() || {};
+            const seen = new Set();
+            Object.values(pState).forEach(arr => {
+              if (!Array.isArray(arr)) return;
+              arr.forEach(meta => {
+                if (!meta || !meta.clientId || meta.clientId === rtClientId || !meta.loggedIn) return;
+                seen.add(meta.clientId);
+                const prev = remotePlayers.get(meta.clientId);
+                const av = AVATARS.find(a => a.id === meta.avatarId) || AVATARS[0];
+                if (prev) {
+                  prev.displayName = meta.displayName || prev.displayName;
+                  prev.avatarId = meta.avatarId || prev.avatarId;
+                  prev.avatarEmoji = meta.avatarEmoji || av.emoji;
+                  prev.avatarBg = meta.avatarBg || av.bg;
+                  prev.status = meta.status || 'ออนไลน์';
+                  prev.worldId = meta.worldId || prev.worldId;
+                  if (typeof meta.mx === 'number') prev.mtx = meta.mx;
+                  if (typeof meta.my === 'number') prev.mty = meta.my;
+                  if (typeof meta.bx === 'number') prev.btx = meta.bx;
+                  if (typeof meta.by === 'number') prev.bty = meta.by;
+                  if (typeof meta.gx === 'number') prev.tgx = meta.gx;
+                  if (typeof meta.gy === 'number') prev.tgy = meta.gy;
+                } else {
+                  remotePlayers.set(meta.clientId, {
+                    clientId: meta.clientId,
+                    username: meta.username || 'player',
+                    displayName: meta.displayName || 'เพื่อนบ้าน',
+                    avatarId: meta.avatarId || 'cat',
+                    avatarEmoji: meta.avatarEmoji || av.emoji,
+                    avatarBg: meta.avatarBg || av.bg,
+                    status: meta.status || 'ออนไลน์',
+                    worldId: meta.worldId || 'market',
+                    mx: typeof meta.mx === 'number' ? meta.mx : 0.52,
+                    my: typeof meta.my === 'number' ? meta.my : 0.62,
+                    mtx: typeof meta.mx === 'number' ? meta.mx : 0.52,
+                    mty: typeof meta.my === 'number' ? meta.my : 0.62,
+                    bx: typeof meta.bx === 'number' ? meta.bx : 0.52,
+                    by: typeof meta.by === 'number' ? meta.by : 0.46,
+                    btx: typeof meta.bx === 'number' ? meta.bx : 0.52,
+                    bty: typeof meta.by === 'number' ? meta.by : 0.46,
+                    gx: typeof meta.gx === 'number' ? meta.gx : 14.8,
+                    gy: typeof meta.gy === 'number' ? meta.gy : 14.8,
+                    tgx: typeof meta.gx === 'number' ? meta.gx : 14.8,
+                    tgy: typeof meta.gy === 'number' ? meta.gy : 14.8,
+                    bubble: '',
+                    bubbleT: 0
+                  });
+                }
+              });
+            });
+            for (const cid of Array.from(remotePlayers.keys())) {
+              if (!seen.has(cid)) remotePlayers.delete(cid);
+            }
+            window.dispatchEvent(new CustomEvent('dn:realtime-presence', { detail: pState }));
+            state.needsRedraw = true;
+          });
+
+          rtChannel.on('broadcast', { event: 'move' }, ({ payload }) => {
+            if (!payload || !payload.clientId || payload.clientId === rtClientId) return;
+            const av = AVATARS.find(a => a.id === payload.avatarId) || AVATARS[0];
+            let rp = remotePlayers.get(payload.clientId);
+            if (!rp) {
+              rp = {
+                clientId: payload.clientId, username: payload.username || 'player',
+                displayName: payload.displayName || 'เพื่อนบ้าน',
+                avatarId: payload.avatarId || 'cat', avatarEmoji: payload.avatarEmoji || av.emoji, avatarBg: payload.avatarBg || av.bg,
+                status: payload.status || 'ออนไลน์', worldId: payload.worldId || 'market',
+                mx: payload.mx ?? 0.52, my: payload.my ?? 0.62, mtx: payload.mx ?? 0.52, mty: payload.my ?? 0.62,
+                bx: payload.bx ?? 0.52, by: payload.by ?? 0.46, btx: payload.bx ?? 0.52, bty: payload.by ?? 0.46,
+                gx: payload.gx ?? 14.8, gy: payload.gy ?? 14.8, tgx: payload.gx ?? 14.8, tgy: payload.gy ?? 14.8,
+                bubble: '', bubbleT: 0
+              };
+              remotePlayers.set(payload.clientId, rp);
+            } else {
+              rp.worldId = payload.worldId || rp.worldId;
+              rp.displayName = payload.displayName || rp.displayName;
+              rp.avatarEmoji = payload.avatarEmoji || av.emoji;
+              rp.avatarBg = payload.avatarBg || av.bg;
+              if (typeof payload.mx === 'number') rp.mtx = payload.mx;
+              if (typeof payload.my === 'number') rp.mty = payload.my;
+              if (typeof payload.bx === 'number') rp.btx = payload.bx;
+              if (typeof payload.by === 'number') rp.bty = payload.by;
+              if (typeof payload.gx === 'number') rp.tgx = payload.gx;
+              if (typeof payload.gy === 'number') rp.tgy = payload.gy;
+            }
+            state.needsRedraw = true;
+          });
+
+          rtChannel.on('broadcast', { event: 'chat' }, ({ payload }) => {
+            if (!payload || payload.clientId === rtClientId || !payload.text) return;
+            const rp = remotePlayers.get(payload.clientId);
+            if (rp) { rp.bubble = payload.text; rp.bubbleT = 5.5; }
+            const wid = payload.worldId || state.currentWorldId;
+            if (!state.serverChats[wid]) state.serverChats[wid] = [];
+            state.serverChats[wid].push({
+              author: payload.displayName || 'เพื่อนบ้าน',
+              avatar: payload.avatarEmoji || '🐱',
+              time: 'เมื่อสักครู่',
+              text: payload.text,
+              isMe: false
+            });
+            if (wid === state.currentWorldId) {
+              if (!state.serverChatOpen) {
+                state.serverChatUnread = (state.serverChatUnread || 0) + 1;
+                const badge = document.getElementById('serverChatUnread');
+                if (badge) { badge.textContent = String(state.serverChatUnread); badge.classList.remove('hidden'); }
+              }
+              if (typeof renderServerChat === 'function') renderServerChat();
+            }
+            state.needsRedraw = true;
+          });
+
+          rtChannel.on('broadcast', { event: 'admin_announce' }, ({ payload }) => {
+            if (!payload || !payload.text) return;
+            const banner = document.getElementById('adminBroadcastBanner');
+            const textEl = document.getElementById('adminBroadcastText');
+            if (banner && textEl) {
+              textEl.textContent = `📢 ประกาศจากแอดมิน: ${payload.text}`;
+              banner.classList.remove('hidden');
+            }
+          });
+
+          rtChannel.subscribe((status) => {
+            if (status === 'SUBSCRIBED') {
+              rtJoined = true;
+              rtTrackPresence();
+            }
+          });
+          window.addEventListener('dn:world-changed', () => rtTrackPresence());
+        } catch (err) {
+          console.warn('Supabase Realtime init skipped:', err);
+        }
+      }
+
       const entities = [
         { id: 'plot-01', zoneNum: 2, category: 'living', type: 'plot', code: 'PLOT-01', name: 'ล็อคบ้านย่านเหนือ #01', subtitle: 'พื้นที่ล็อคบ้านพร้อมเช่า • 50 บาท / 30 วัน', gx: 1, gy: 2, gw: 2, gh: 2, rentPrice: 50, desc: 'ล็อคบ้านทำเลดีติดสวนสาธารณะ เช่าเริ่มต้น 50 บาท / 30 วัน แล้วเปิดฟังก์ชันแต่งบ้านและตู้จดหมายได้ทันที' },
         { id: 'plot-02', zoneNum: 1, category: 'living', type: 'plot', code: 'PLOT-02', name: 'ล็อคบ้านว่าง #02', subtitle: 'พื้นที่ล็อคบ้านพร้อมเช่า • 50 บาท / 30 วัน', gx: 5, gy: 2, gw: 2, gh: 2, rentPrice: 50, desc: 'ล็อคบ้านว่างทำเลสงบริมถนนใหญ่ พร้อมเช่าและเลือกสไตล์บ้านได้ทันที' },
@@ -2982,11 +3202,32 @@
         if (!url) return null;
         const c = url.trim();
         if (/^[a-zA-Z0-9_-]{11}$/.test(c)) return c;
-        for (const rx of [/(?:youtube\.com\/watch\?v=)([a-zA-Z0-9_-]{11})/, /(?:youtu\.be\/)([a-zA-Z0-9_-]{11})/, /(?:youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/, /(?:youtube\.com\/shorts\/)([a-zA-Z0-9_-]{11})/, /(?:youtube\.com\/live\/)([a-zA-Z0-9_-]{11})/]) {
+        try {
+          const u = new URL(/^https?:\/\//i.test(c) ? c : 'https://' + c);
+          const host = u.hostname.replace(/^www\./, '').toLowerCase();
+          if (host === 'youtu.be') {
+            const seg = u.pathname.split('/').filter(Boolean)[0];
+            if (seg && /^[a-zA-Z0-9_-]{11}$/.test(seg)) return seg;
+          }
+          if (host.endsWith('youtube.com') || host.endsWith('youtube-nocookie.com')) {
+            const v = u.searchParams.get('v');
+            if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+            const parts = u.pathname.split('/').filter(Boolean);
+            if (parts.length >= 2 && ['embed', 'shorts', 'live', 'v'].includes(parts[0]) && /^[a-zA-Z0-9_-]{11}$/.test(parts[1])) {
+              return parts[1];
+            }
+          }
+        } catch (e) {}
+        for (const rx of [/[?&]v=([a-zA-Z0-9_-]{11})/, /(?:youtu\.be\/)([a-zA-Z0-9_-]{11})/, /(?:embed|shorts|live)\/([a-zA-Z0-9_-]{11})/]) {
           const m = c.match(rx);
           if (m && m[1]) return m[1];
         }
         return null;
+      }
+      function extractYouTubePlaylistId(url) {
+        if (!url) return null;
+        const m = String(url).match(/[?&]list=([a-zA-Z0-9_-]+)/);
+        return m ? m[1] : null;
       }
 
       function normalizeHex(val, fallback) {
@@ -4064,6 +4305,17 @@
           px: n.x * w, py: n.y * h, avatar: n.avatar, bg: n.bg, name: n.name, isMe: false,
           bubble: n.msgT > 0 ? n.msg : '', walkBob: false
         }));
+        remotePlayers.forEach(rp => {
+          if (rp.worldId !== state.currentWorldId) return;
+          const rdx = rp.btx - rp.bx, rdy = rp.bty - rp.by;
+          let rWalk = false;
+          if (Math.hypot(rdx, rdy) > 0.003) { rp.bx += rdx * 0.12; rp.by += rdy * 0.12; rWalk = true; }
+          if (rp.bubbleT > 0) rp.bubbleT = Math.max(0, rp.bubbleT - 0.016);
+          actors.push({
+            px: rp.bx * w, py: rp.by * h, avatar: rp.avatarEmoji, bg: rp.avatarBg,
+            name: rp.displayName, isMe: false, bubble: rp.bubbleT > 0 ? rp.bubble : '', walkBob: rWalk
+          });
+        });
         const myAv = AVATARS.find(a => a.id === state.user.avatarId) || AVATARS[0];
         actors.push({
           px: bp.x * w, py: bp.y * h, avatar: myAv.emoji, bg: myAv.bg,
@@ -4238,6 +4490,17 @@
           px: n.x * w, py: n.y * h, avatar: n.avatar, bg: n.bg, name: n.name, isMe: false,
           bubble: n.msgT > 0 ? n.msg : '', walkBob: false
         }));
+        remotePlayers.forEach(rp => {
+          if (rp.worldId !== state.currentWorldId) return;
+          const rdx = rp.mtx - rp.mx, rdy = rp.mty - rp.my;
+          let rWalk = false;
+          if (Math.hypot(rdx, rdy) > 0.003) { rp.mx += rdx * 0.12; rp.my += rdy * 0.12; rWalk = true; }
+          if (rp.bubbleT > 0) rp.bubbleT = Math.max(0, rp.bubbleT - 0.016);
+          actors.push({
+            px: rp.mx * w, py: rp.my * h, avatar: rp.avatarEmoji, bg: rp.avatarBg,
+            name: rp.displayName, isMe: false, bubble: rp.bubbleT > 0 ? rp.bubble : '', walkBob: rWalk
+          });
+        });
         const myAv = AVATARS.find(a => a.id === state.user.avatarId) || AVATARS[0];
         actors.push({
           px: mp.x * w, py: mp.y * h, avatar: myAv.emoji, bg: myAv.bg,
@@ -4354,12 +4617,30 @@
         const playerActor = (tp && typeof isLoggedInGate !== 'undefined' && isLoggedInGate)
           ? [{ type: 'town_player', gx: tp.gx, gy: tp.gy, gw: 0, gh: 0 }]
           : [];
-        const sorted = [...entities, ...walkers, ...playerActor].sort((a, b) => (a.gx + (a.gw || 0) * 0.5 + a.gy + (a.gh || 0) * 0.5) - (b.gx + (b.gw || 0) * 0.5 + b.gy + (b.gh || 0) * 0.5));
+        const remoteTownActors = [];
+        remotePlayers.forEach(rp => {
+          if (rp.worldId !== state.currentWorldId) return;
+          const rdx = rp.tgx - rp.gx, rdy = rp.tgy - rp.gy;
+          const rdist = Math.hypot(rdx, rdy);
+          let rWalk = false;
+          if (rdist > 0.04) {
+            const mv = Math.min(rdist, Math.max(0.06, rdist * 0.12));
+            rp.gx += (rdx / rdist) * mv; rp.gy += (rdy / rdist) * mv; rWalk = true;
+          } else { rp.gx = rp.tgx; rp.gy = rp.tgy; }
+          if (rp.bubbleT > 0) rp.bubbleT = Math.max(0, rp.bubbleT - 0.016);
+          remoteTownActors.push({ type: 'remote_player', gx: rp.gx, gy: rp.gy, gw: 0, gh: 0, rp, rWalk });
+        });
+        const sorted = [...entities, ...walkers, ...playerActor, ...remoteTownActors].sort((a, b) => (a.gx + (a.gw || 0) * 0.5 + a.gy + (a.gh || 0) * 0.5) - (b.gx + (b.gw || 0) * 0.5 + b.gy + (b.gh || 0) * 0.5));
         for (const e of sorted) {
           if (e.type === 'town_player') {
             const p = isoToScreen(tp.gx, tp.gy);
             const myAv = AVATARS.find(a => a.id === state.user.avatarId) || AVATARS[0];
             drawBeachCharacter(p.x, p.y, myAv.emoji, myAv.bg, `${state.user.displayName} (คุณ)`, true, tp.bubbleT > 0 ? tp.bubble : '', tpWalking);
+            continue;
+          }
+          if (e.type === 'remote_player') {
+            const p = isoToScreen(e.rp.gx, e.rp.gy);
+            drawBeachCharacter(p.x, p.y, e.rp.avatarEmoji, e.rp.avatarBg, e.rp.displayName, false, e.rp.bubbleT > 0 ? e.rp.bubble : '', e.rWalk);
             continue;
           }
           if (e.type === 'actor') { if (typeof claudeDrawTownActor === 'function') claudeDrawTownActor(e, amb); continue; }
@@ -5477,10 +5758,19 @@
           st.textContent = 'SoundCloud Player';
           if (extLink) { extLink.href = rawUrl; extLink.classList.remove('hidden'); }
           clr.classList.remove('hidden');
-        } else if (state.youtubeVideoId) {
-          const watchUrl = `https://www.youtube.com/watch?v=${state.youtubeVideoId}`;
-          wrap.innerHTML = `<iframe class="w-full h-full" src="https://www.youtube-nocookie.com/embed/${state.youtubeVideoId}?autoplay=1&rel=0&modestbranding=1" title="YouTube Music Player" frameborder="0" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe>`;
-          st.textContent = `YouTube ID: ${state.youtubeVideoId} (หากติด Error 153 ให้ใช้วิทยุ Lo-Fi หรือเปิดไฟล์ MP3 ด้านบน)`;
+        } else if (state.youtubeVideoId || extractYouTubePlaylistId(rawUrl)) {
+          const listId = extractYouTubePlaylistId(rawUrl);
+          const originParam = (window.location.protocol === 'https:' || window.location.protocol === 'http:')
+            ? `&origin=${encodeURIComponent(window.location.origin)}`
+            : '';
+          const embedSrc = state.youtubeVideoId
+            ? `https://www.youtube.com/embed/${state.youtubeVideoId}?autoplay=1&rel=0&playsinline=1&enablejsapi=1${listId ? '&list=' + encodeURIComponent(listId) : ''}${originParam}`
+            : `https://www.youtube.com/embed/videoseries?list=${encodeURIComponent(listId)}&autoplay=1&rel=0&playsinline=1${originParam}`;
+          const watchUrl = state.youtubeVideoId
+            ? `https://www.youtube.com/watch?v=${state.youtubeVideoId}${listId ? '&list=' + encodeURIComponent(listId) : ''}`
+            : `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`;
+          wrap.innerHTML = `<iframe class="w-full h-full border-0" src="${embedSrc}" title="YouTube Music Player" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe>`;
+          st.textContent = state.youtubeVideoId ? `กำลังเล่น YouTube (${state.youtubeVideoId})` : 'กำลังเล่น YouTube Playlist';
           if (extLink) { extLink.href = watchUrl; extLink.classList.remove('hidden'); }
           clr.classList.remove('hidden');
         } else {
@@ -6186,6 +6476,7 @@
               const nx = Math.max(0.08, Math.min(0.92, sx / canvas.width));
               const ny = Math.max(0.40, Math.min(0.86, sy / canvas.height));
               state.marketPlayer.tx = nx; state.marketPlayer.ty = ny;
+              rtBroadcastMove();
               state.needsRedraw = true;
             }
           } else if (wld.type === 'beach') {
@@ -6213,6 +6504,7 @@
               const ny = Math.max(0.36, Math.min(0.55, sy / canvas.height));
               state.beachPlayer.tx = nx;
               state.beachPlayer.ty = ny;
+              rtBroadcastMove();
               state.needsRedraw = true;
             }
           } else {
@@ -6241,6 +6533,7 @@
                   state.townPlayer.tx = Math.max(0.6, Math.min(GRID_SIZE - 0.6, iso.gx));
                   state.townPlayer.ty = Math.max(0.6, Math.min(GRID_SIZE - 0.6, iso.gy));
                   state.townPlayer.walkMarkT = 1.1;
+                  rtBroadcastMove();
                   state.needsRedraw = true;
                 }
               }
@@ -6324,12 +6617,16 @@
         const isSpotify = /open\.spotify\.com\/(track|playlist|album)\//.test(raw);
         const isSC = /soundcloud\.com\//.test(raw);
         const vid = extractYouTubeId(raw);
-        if (!vid && !isDirect && !isSpotify && !isSC) {
+        const listId = extractYouTubePlaylistId(raw);
+        if (!vid && !listId && !isDirect && !isSpotify && !isSC) {
           showToast('กรุณาวางลิงก์ YouTube, Spotify, SoundCloud หรือไฟล์ .mp3 ที่ถูกต้องครับ');
           return;
         }
         state.youtubeUrl = raw; state.youtubeVideoId = vid || ''; saveLocalState(); renderYouTubeEmbed();
-        showToast('เปิดเพลงจากลิงก์ในบ้านเรียบร้อย!');
+        showToast('▶️ เปิดเพลงจากลิงก์ในบ้านเรียบร้อย!');
+      });
+      document.getElementById('ytUrlInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') document.getElementById('btnApplyYoutube').click();
       });
       document.querySelectorAll('[data-yt-preset]').forEach(btn => {
         btn.addEventListener('click', () => {
@@ -7690,6 +7987,7 @@
           if (state.townPlayer && (Math.hypot(state.townPlayer.tx - state.townPlayer.gx, state.townPlayer.ty - state.townPlayer.gy) > 0.04 || state.townPlayer.walkMarkT > 0 || state.townPlayer.bubbleT > 0)) {
             state.needsRedraw = true;
           }
+          if (remotePlayers.size > 0) state.needsRedraw = true;
           if (!state.ecoMode || state.needsRedraw) { renderTown(); state.needsRedraw = false; }
         } else if (state.viewMode === 'interior') {
           if (!state.ecoMode) {
@@ -7910,8 +8208,11 @@
         titleEl.textContent = `ผู้เล่น #${wld.num} (${wld.pop}/${wld.maxPop})`;
 
         const myAv = AVATARS.find(a => a.id === state.user.avatarId) || AVATARS[0];
-        const visibleCount = Math.max(0, Math.min(SAMPLE_PLAYER_NAMES.length, wld.pop - 1));
-        const others = SAMPLE_PLAYER_NAMES.slice(0, visibleCount);
+        const realOthers = Array.from(remotePlayers.values())
+          .filter(rp => rp.worldId === state.currentWorldId)
+          .map(rp => ({ name: rp.displayName, handle: '@' + rp.username, avatar: rp.avatarEmoji, status: rp.status || 'ออนไลน์จริง', isReal: true }));
+        const others = realOthers;
+        const visibleCount = others.length;
 
         let rows = `
           <div class="flex items-center justify-between gap-1.5 rounded-xl bg-sageLight/65 border border-outline/30 px-2 py-1.5">
@@ -8294,7 +8595,11 @@
         } else if (state.townPlayer) {
           state.townPlayer.bubble = txt; state.townPlayer.bubbleT = 5.5;
         }
+        rtBroadcastChat(txt);
         renderServerChat();
+        // Only send sample NPC reply when alone in this server
+        const hasRealPeers = Array.from(remotePlayers.values()).some(rp => rp.worldId === wid);
+        if (hasRealPeers) return;
         // Friendly neighbor reply in that server
         setTimeout(() => {
           const replies = [
@@ -11128,6 +11433,7 @@
         });
         cTownWalkers.forEach(a => add(isoToScreen(a.gx, a.gy), -10, 30, 24));
         if (state.townPlayer && typeof isLoggedInGate !== 'undefined' && isLoggedInGate) { add(isoToScreen(state.townPlayer.gx, state.townPlayer.gy), -14, 62, 44, '255,220,160'); }
+        remotePlayers.forEach(rp => { if (rp.worldId === state.currentWorldId) add(isoToScreen(rp.gx, rp.gy), -14, 52, 38, '255,215,150'); });
         drawDarkness(ctx, [1, 0, 0, 1, 0, 0], 0.44, holes);
         glows.forEach(g => glow(ctx, g.x, g.y, g.rx, g.ry, g.rgb, 0.22));
       }
@@ -11370,6 +11676,7 @@
           if (shield) shield.classList.add('hidden');
           if (gate) gate.classList.add('hidden');
           if (spec) spec.classList.add('hidden');
+          if (typeof rtTrackPresence === 'function') rtTrackPresence();
         } else {
           // When peeking, remove the full-screen shield so guests can pan/zoom and switch servers/maps freely,
           // while body.guest-peek-mode + canvas click guards block houses and all interactive features.
@@ -11377,6 +11684,7 @@
           if (gate) gate.classList.toggle('hidden', peeking);
           if (spec) spec.classList.toggle('hidden', !peeking);
           if (typeof closeDetail === 'function') closeDetail();
+          if (typeof rtTrackPresence === 'function') rtTrackPresence();
         }
       }
 
@@ -11926,8 +12234,9 @@
           const txt = (inp ? inp.value : '').trim();
           if (!txt || !writeJson(BROADCAST_KEY, { text: txt, at: Date.now(), by: adminState.user })) return;
           showBroadcast();
+          if (typeof rtBroadcastAdminAnnouncement === 'function') rtBroadcastAdminAnnouncement(txt);
           inp.value = '';
-          showToast('📢 ส่งประกาศแล้ว');
+          showToast('📢 ส่งประกาศถึงทุกคนออนไลน์แล้ว');
         });
         bind('btnCloseBroadcast', () => document.getElementById('adminBroadcastBanner').classList.add('hidden'));
 
@@ -11992,6 +12301,7 @@
           if (zr) zr.textContent = '62%';
         }
         initGateAdminAccess();
+        initSupabaseRealtime();
         syncHouseOwnershipUI();
         const btnRent = document.getElementById('btnRentHouseTop');
         if (btnRent) {
